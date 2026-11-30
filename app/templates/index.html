@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>磅单入仓校验 · 规则触发样单求解</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>料场磅单入仓校验 · 新规则触发样单求解</h1>
+  <p class="sub">录入旧版 / 新版两版规则并选择一条新规则，系统寻找能<strong>单独</strong>触发它的单行磅单（单位：千克，整数，0~100000，毛重 ≥ 皮重）。</p>
+</header>
+
+{% if errors %}
+<section class="banner error">
+  <strong>输入有误：</strong>
+  <ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul>
+</section>
+{% endif %}
+
+<section class="presets">
+  <span>载入预置样例：</span>
+  {% for key, p in presets.items() %}
+    <a class="btn small" href="/?preset={{ key }}">{{ p.name }}</a>
+  {% endfor %}
+</section>
+
+<form method="post" action="/solve" id="rule-form">
+  <div class="columns">
+    <div class="column">
+      <h2>旧版规则</h2>
+      <div id="old-rows" class="rows"></div>
+      <button type="button" class="btn small" onclick="addRow('old')">＋ 添加旧版规则</button>
+    </div>
+    <div class="column">
+      <h2>新版规则</h2>
+      <div id="new-rows" class="rows"></div>
+      <button type="button" class="btn small" onclick="addRow('new')">＋ 添加新版规则</button>
+      <p class="hint">用单选按钮指定本次要单独触发的<strong>目标新规则</strong>。</p>
+    </div>
+  </div>
+  <div class="actions">
+    <button type="submit" class="btn primary">求解样单</button>
+  </div>
+</form>
+
+{% if result and result.solvable %}
+<section class="result">
+  <h2>✅ 有解：找到可单独触发「{{ result.target.describe() }}」的样单</h2>
+  <p>触发的拒收分支：<code>{{ result.branch.label }}</code></p>
+  <table class="ticket">
+    <tr><th>毛重 G</th><th>皮重 T</th><th>申报净重 D</th><th>实际净重 N=G−T</th></tr>
+    <tr>
+      <td>{{ ticket.gross }}</td><td>{{ ticket.tare }}</td>
+      <td>{{ ticket.declared_net }}</td><td>{{ ticket.actual_net }}</td>
+    </tr>
+  </table>
+
+  <h3>同一份单行磅单 CSV 试跑两版校验</h3>
+  <pre class="csv">{{ csv_text }}</pre>
+  <div class="run-grid">
+    <div>
+      <h4>旧版校验结果</h4>
+      <table class="run">
+        {% for x in old_run %}
+        <tr class="{{ 'pass' if x.ok else 'fail' }}">
+          <td>{{ x.rule.rid }}</td><td>{{ x.rule.describe() }}</td>
+          <td>{{ '通过' if x.ok else '退回' }}</td><td>{{ x.msg }}</td>
+        </tr>
+        {% else %}<tr><td colspan="4">旧版无规则（视为全部通过）</td></tr>{% endfor %}
+      </table>
+    </div>
+    <div>
+      <h4>新版校验结果</h4>
+      <table class="run">
+        {% for x in new_run %}
+        <tr class="{{ 'pass' if x.ok else 'fail' }}">
+          <td>{{ x.rule.rid }}{% if x.rule.rid == result.target.rid %} ★目标{% endif %}</td>
+          <td>{{ x.rule.describe() }}</td>
+          <td>{{ '通过' if x.ok else '退回' }}</td><td>{{ x.msg }}</td>
+        </tr>
+        {% endfor %}
+      </table>
+    </div>
+  </div>
+
+  {% if download_allowed %}
+  <p>闸门条件满足（旧版全过，新版仅目标规则退回），可下载该样单 CSV：</p>
+  <form method="post" action="/download" id="download-form">
+    <button class="btn primary" type="submit">下载样单 CSV</button>
+  </form>
+  {% else %}
+  <p class="banner error">闸门条件不满足，不提供下载。</p>
+  {% endif %}
+</section>
+{% endif %}
+
+{% if unsolvable and not unsolvable.solvable %}
+<section class="result">
+  <h2>⛔ 无解：不存在能单独触发「{{ unsolvable.target.describe() }}」的样单</h2>
+  <p>{{ unsolvable.note }}</p>
+  {% if unsolvable.core %}
+  <h3>最小阻断项（共 {{ unsolvable.core|length }} 项，少任一项即有解）</h3>
+  <table class="run">
+    <tr><th>来源</th><th>规则</th><th>含义</th></tr>
+    {% for r in unsolvable.core %}
+    <tr class="fail">
+      <td>{{ '旧版' if r.rid.startswith('O') else '新版（其余）' }}</td>
+      <td>{{ r.rid }}</td><td>{{ r.describe() }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+</section>
+{% endif %}
+
+<script>
+  const WEIGHT_CHOICES = {{ weight_choices|tojson }};
+  const WEIGHT_LABELS = {{ weight_labels|tojson }};
+  const PRESET_DATA = {{ presets|tojson }};
+  const LOADED = {{ loaded|tojson }};
+</script>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
