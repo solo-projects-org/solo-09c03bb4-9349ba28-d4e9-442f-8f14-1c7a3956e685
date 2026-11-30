@@ -3,124 +3,95 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>磅单入仓校验 · 规则触发样单求解</title>
+  <title>{{ title }} · 导入</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
 <header>
-  <h1>料场磅单入仓校验 · 新规则触发样单求解</h1>
-  <p class="sub">录入旧版 / 新版两版规则并选择一条新规则，系统寻找能<strong>单独</strong>触发它的单行磅单（单位：千克，整数，0~100000，毛重 ≥ 皮重）。</p>
+  <h1>{{ title }}</h1>
+  <p class="sub">
+    归档时毛重与皮重按同一档距四舍五入，申报净重保留原值。导入旧磅单后，
+    系统逐票检查能否还原出满足固定重量限制的整数组合，再按导入时选定的规则版本判定
+    <strong>准入仓 / 退回 / 待查纸单 / 归档有误</strong>。
+  </p>
 </header>
+
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% for category, message in messages %}
+    <section class="banner {{ category }}">{{ message }}</section>
+  {% endfor %}
+{% endwith %}
 
 {% if errors %}
 <section class="banner error">
-  <strong>输入有误：</strong>
+  <strong>导入失败：</strong>
   <ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul>
 </section>
 {% endif %}
 
-<section class="presets">
-  <span>载入预置样例：</span>
-  {% for key, p in presets.items() %}
-    <a class="btn small" href="/?preset={{ key }}">{{ p.name }}</a>
-  {% endfor %}
-</section>
+<section class="card">
+  <h2>1. 上传磅单 CSV</h2>
+  <ul class="notes">
+    <li>列：票号、毛重、皮重、申报净重；支持表头
+      <code>ticket_id,gross_kg,tare_kg,declared_net_kg</code>（也接受中文表头），无表头时按此顺序取 4 列。</li>
+    <li>单次至多 <strong>{{ max_rows }}</strong> 行，票号必须唯一；重量为 0~100000 的整数千克。</li>
+    <li>CSV 需为 UTF-8 编码。<a href="{{ url_for('sample_csv') }}">下载演示 CSV</a></li>
+  </ul>
 
-<form method="post" action="/solve" id="rule-form">
-  <div class="columns">
-    <div class="column">
-      <h2>旧版规则</h2>
-      <div id="old-rows" class="rows"></div>
-      <button type="button" class="btn small" onclick="addRow('old')">＋ 添加旧版规则</button>
+  <form method="post" action="{{ url_for('import_csv') }}"
+        enctype="multipart/form-data" id="import-form">
+    <div class="field">
+      <label for="csv_file">CSV 文件</label>
+      <input id="csv_file" type="file" name="csv_file" accept=".csv,text/csv" required>
     </div>
-    <div class="column">
-      <h2>新版规则</h2>
-      <div id="new-rows" class="rows"></div>
-      <button type="button" class="btn small" onclick="addRow('new')">＋ 添加新版规则</button>
-      <p class="hint">用单选按钮指定本次要单独触发的<strong>目标新规则</strong>。</p>
+    <div class="field">
+      <label for="step">归档档距（千克）</label>
+      <select id="step" name="step" required>
+        {% for s in steps %}<option value="{{ s }}" {% if s == 1000 %}selected{% endif %}>档距 {{ s }}</option>{% endfor %}
+      </select>
+      <span class="hint">毛重、皮重按同一档距四舍五入；档距为偶数，采用半数向上。</span>
     </div>
-  </div>
-  <div class="actions">
-    <button type="submit" class="btn primary">求解样单</button>
-  </div>
-</form>
-
-{% if result and result.solvable %}
-<section class="result">
-  <h2>✅ 有解：找到可单独触发「{{ result.target.describe() }}」的样单</h2>
-  <p>触发的拒收分支：<code>{{ result.branch.label }}</code></p>
-  <table class="ticket">
-    <tr><th>毛重 G</th><th>皮重 T</th><th>申报净重 D</th><th>实际净重 N=G−T</th></tr>
-    <tr>
-      <td>{{ ticket.gross }}</td><td>{{ ticket.tare }}</td>
-      <td>{{ ticket.declared_net }}</td><td>{{ ticket.actual_net }}</td>
-    </tr>
-  </table>
-
-  <h3>同一份单行磅单 CSV 试跑两版校验</h3>
-  <pre class="csv">{{ csv_text }}</pre>
-  <div class="run-grid">
-    <div>
-      <h4>旧版校验结果</h4>
-      <table class="run">
-        {% for x in old_run %}
-        <tr class="{{ 'pass' if x.ok else 'fail' }}">
-          <td>{{ x.rule.rid }}</td><td>{{ x.rule.describe() }}</td>
-          <td>{{ '通过' if x.ok else '退回' }}</td><td>{{ x.msg }}</td>
-        </tr>
-        {% else %}<tr><td colspan="4">旧版无规则（视为全部通过）</td></tr>{% endfor %}
-      </table>
-    </div>
-    <div>
-      <h4>新版校验结果</h4>
-      <table class="run">
-        {% for x in new_run %}
-        <tr class="{{ 'pass' if x.ok else 'fail' }}">
-          <td>{{ x.rule.rid }}{% if x.rule.rid == result.target.rid %} ★目标{% endif %}</td>
-          <td>{{ x.rule.describe() }}</td>
-          <td>{{ '通过' if x.ok else '退回' }}</td><td>{{ x.msg }}</td>
-        </tr>
+    <div class="field">
+      <label for="ruleset">判定规则版本</label>
+      <select id="ruleset" name="ruleset" required>
+        {% for key, rs in rulesets.items() %}
+        <option value="{{ key }}" {% if key == default_ruleset %}selected{% endif %}>{{ rs.name }}</option>
         {% endfor %}
-      </table>
+      </select>
+      <span class="hint">导入后复核沿用这一版，不再切换。</span>
     </div>
-  </div>
-
-  {% if download_allowed %}
-  <p>闸门条件满足（旧版全过，新版仅目标规则退回），可下载该样单 CSV：</p>
-  <form method="post" action="/download" id="download-form">
-    <button class="btn primary" type="submit">下载样单 CSV</button>
+    <div class="rules-preview">
+      {% for key, rs in rulesets.items() %}
+      <div class="ruleset">
+        <h3>{{ rs.name }}</h3>
+        <p class="hint">{{ rs.description }}</p>
+        <ul>{% for r in rs.rules %}<li><code>{{ r.rid }}</code> {{ r.describe() }}</li>{% endfor %}</ul>
+      </div>
+      {% endfor %}
+    </div>
+    <div class="actions">
+      <button type="submit" class="btn primary">导入并判定</button>
+    </div>
   </form>
-  {% else %}
-  <p class="banner error">闸门条件不满足，不提供下载。</p>
-  {% endif %}
 </section>
-{% endif %}
 
-{% if unsolvable and not unsolvable.solvable %}
-<section class="result">
-  <h2>⛔ 无解：不存在能单独触发「{{ unsolvable.target.describe() }}」的样单</h2>
-  <p>{{ unsolvable.note }}</p>
-  {% if unsolvable.core %}
-  <h3>最小阻断项（共 {{ unsolvable.core|length }} 项，少任一项即有解）</h3>
-  <table class="run">
-    <tr><th>来源</th><th>规则</th><th>含义</th></tr>
-    {% for r in unsolvable.core %}
-    <tr class="fail">
-      <td>{{ '旧版' if r.rid.startswith('O') else '新版（其余）' }}</td>
-      <td>{{ r.rid }}</td><td>{{ r.describe() }}</td>
-    </tr>
-    {% endfor %}
-  </table>
-  {% endif %}
+<section class="card">
+  <h2>没有现成 CSV？</h2>
+  <p>载入一个 6 票的演示批次（档距 1000 千克），选择 v2 时四种判定都会出现，可直接演示补录与下载。</p>
+  <form method="post" action="{{ url_for('load_demo') }}">
+    <label class="inline">规则版本
+      <select name="ruleset">
+        {% for key, rs in rulesets.items() %}
+        <option value="{{ key }}" {% if key == demo_ruleset %}selected{% endif %}>{{ rs.name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button type="submit" class="btn">载入演示批次</button>
+  </form>
 </section>
-{% endif %}
 
-<script>
-  const WEIGHT_CHOICES = {{ weight_choices|tojson }};
-  const WEIGHT_LABELS = {{ weight_labels|tojson }};
-  const PRESET_DATA = {{ presets|tojson }};
-  const LOADED = {{ loaded|tojson }};
-</script>
-<script src="{{ url_for('static', filename='app.js') }}"></script>
+<footer class="foot">
+  固定重量限制：毛重、皮重、申报净重均为 0~100000 的整数，且毛重 ≥ 皮重。
+</footer>
 </body>
 </html>

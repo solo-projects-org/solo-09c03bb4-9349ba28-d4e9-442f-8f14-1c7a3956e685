@@ -1,29 +1,51 @@
-"""核心求解器：为指定新规则寻找可单独触发它的样单，无解时求最小阻断集。
+"""旧磅单入仓判定核心。
 
-问题模型
+业务背景
 ========
-磅单三个整数变量（单位：千克，取值均在 [0, 100000]）：
-    G 毛重, T 皮重, D 申报净重；实际净重 N = G - T >= 0。
+一批旧磅单在归档时，毛重与皮重按同一档距（10 / 100 / 1000 千克）四舍五入，
+申报净重保留原值。入仓时要判断：每张票是否存在能还原归档读数、且满足固定
+重量限制的整数毛重 / 皮重组合；再把这些组合逐一代入**导入时选定的那一版**
+规则，决定该票的去向。
 
-两类规则：
-1. interval：限定某一重量（G/T/D/N）的闭区间 [low, high]。
-2. diff：限定 |D - N| <= c。
+固定重量限制（与规则版本无关，始终生效）
+----------------------------------------
+* 毛重、皮重、申报净重均为 0 ~ 100000 的整数；
+* 毛重 >= 皮重（因此实际净重 N = 毛重 - 皮重 也在 0 ~ 100000）。
 
-样单拒收一条规则的条件是三个互斥分支之一：
-    interval 规则：N_w > high（high 分支）或 N_w < low（low 分支）
-    diff 规则：    D - N >= c+1（d_minus_n_gte）或 N - D >= c+1（n_minus_d_gte）
+档距还原
+--------
+四舍五入采用“半数向上”（round half up）。对档距 S（10 / 100 / 1000）和归档
+读数 A：
+* 若 A 不是 S 的整数倍，则不存在任何整数能四舍五入成 A；
+* 否则整数原值范围是 [A - S/2, A + S/2 - 1]，再与 0 ~ 100000 取交。
+  例如 S=1000, A=50000 -> [49500, 50499]；下界 49500 四舍五入为 50000
+  （半数向上），而 50500 会进位到 51000。
 
-求解：在“硬约束（固定限制）+ 旧版规则 + 其余新规则”之上叠加 R* 的某一拒收分支，
-区间约束做整数闭区间交，差值约束用精确存在性判据，逐分支判定并构造见证样单。
+逐票判定
+--------
+候选组合 C = {(G, T, D0) : G 可还原归档毛重, T 可还原归档皮重, G >= T,
+三者均在固定限制内}，其中 D0 是归档申报净重原值。把 C 中每个组合代入所选
+规则版本：
+* C 为空                         -> archive_error（归档有误）；
+* C 中全部组合通过               -> admitted（准入仓）；
+* C 中全部组合未通过             -> rejected（退回）；
+* 一部分通过、一部分未通过       -> pending（待查纸单）。
 
-无解时用删除法（deletion filter）求包含意义下最小的阻断集：
-保留硬约束与 R* 拒收条件，逐个尝试删除候选规则，若删除后仍无解则永久删除，
-否则保留。最终集合中少任一项就有解。
+补录
+----
+可按票号补录纸单上的原值毛重 / 皮重（可只补一项，另一项沿用上次补录值）。
+补录值必须同时满足：按档距四舍五入等于归档读数、在 0 ~ 100000 内、与另一项
+（补录值或归档可还原范围）能组成 毛重 >= 皮重 的组合。任一条不满足，整次
+补录退回，票的补录值和判定保持上一次结果。补录成功后，该票的候选组合按补录
+值收缩，并立即用**导入时选定的规则版本**重新判定。
 """
 
-from dataclasses import dataclass, field
+from __future__ import annotations
+
+from dataclasses import dataclass
 
 MAX_W = 100000
+STEPS = (10, 100, 1000)
 WEIGHTS = ("gross", "tare", "declared_net", "actual_net")
 WEIGHT_LABELS = {
     "gross": "毛重",
@@ -32,12 +54,25 @@ WEIGHT_LABELS = {
     "actual_net": "实际净重",
 }
 
+STATUS_ADMITTED = "admitted"
+STATUS_REJECTED = "rejected"
+STATUS_PENDING = "pending"
+STATUS_ARCHIVE_ERROR = "archive_error"
+STATUS_LABELS = {
+    STATUS_ADMITTED: "准入仓",
+    STATUS_REJECTED: "退回",
+    STATUS_PENDING: "待查纸单",
+    STATUS_ARCHIVE_ERROR: "归档有误",
+}
 
-@dataclass
+
+@dataclass(frozen=True)
 class Rule:
+    """一版规则中的单条规则。"""
+
     rid: str
-    kind: str          # "interval" | "diff"
-    weight: str | None = None   # interval 时取 WEIGHTS 之一
+    kind: str                    # "interval" | "diff"
+    weight: str | None = None    # interval 时取 WEIGHTS 之一
     low: int | None = None
     high: int | None = None
     max_diff: int | None = None
@@ -65,287 +100,240 @@ class Rule:
             return f"{WEIGHT_LABELS[self.weight]} ∈ [{self.low}, {self.high}]"
         return f"|申报净重 − 实际净重| ≤ {self.max_diff}"
 
-    def evaluate(self, ticket: "Ticket") -> tuple[bool, str]:
-        """对一张磅单执行校验，返回 (是否通过, 说明)。"""
+    def evaluate(self, gross: int, tare: int, declared_net: int) -> bool:
+        """判定一个确定的整数组合是否通过本规则。"""
+        actual_net = gross - tare
         if self.kind == "interval":
-            value = ticket.value_of(self.weight)
-            ok = self.low <= value <= self.high
-            label = WEIGHT_LABELS[self.weight]
-            if ok:
-                return True, f"{label}={value} 落在 [{self.low}, {self.high}] 内"
-            return False, f"{label}={value} 超出 [{self.low}, {self.high}]"
-        diff = abs(ticket.declared_net - ticket.actual_net)
-        ok = diff <= self.max_diff
-        if ok:
-            return True, f"|申报净重−实际净重|={diff} ≤ {self.max_diff}"
-        return False, f"|申报净重−实际净重|={diff} > {self.max_diff}"
+            value = {
+                "gross": gross,
+                "tare": tare,
+                "declared_net": declared_net,
+                "actual_net": actual_net,
+            }[self.weight]
+            return self.low <= value <= self.high
+        return abs(declared_net - actual_net) <= self.max_diff
 
 
-@dataclass
-class Ticket:
+@dataclass(frozen=True)
+class ArchivedTicket:
+    """一张归档磅单：票号、归档毛重、归档皮重、申报净重（保留原值）。"""
+
+    ticket_id: str
     gross: int
     tare: int
     declared_net: int
 
-    @property
-    def actual_net(self) -> int:
-        return self.gross - self.tare
 
-    def value_of(self, weight: str) -> int:
-        return {
-            "gross": self.gross,
-            "tare": self.tare,
-            "declared_net": self.declared_net,
-            "actual_net": self.actual_net,
-        }[weight]
+def round_half_up(value: int, step: int) -> int:
+    """按档距四舍五入（半数向上）。"""
+    if step not in STEPS:
+        raise ValueError(f"档距必须是 {STEPS} 之一")
+    return (value + step // 2) // step * step
 
-    def validate_hard(self) -> str | None:
-        for name, v in (
-            ("毛重", self.gross),
-            ("皮重", self.tare),
-            ("申报净重", self.declared_net),
-        ):
-            if not isinstance(v, int) or not (0 <= v <= MAX_W):
-                return f"{name}必须是 0~{MAX_W} 的整数"
-        if self.gross < self.tare:
-            return "毛重必须不小于皮重"
+
+def raw_value_range(archived: int, step: int) -> tuple[int, int] | None:
+    """归档读数 A 对应的整数原值闭区间；A 不是档距整数倍时返回 None。"""
+    if step not in STEPS:
+        raise ValueError(f"档距必须是 {STEPS} 之一")
+    if archived % step != 0:
         return None
+    half = step // 2
+    return max(0, archived - half), min(MAX_W, archived + half - 1)
 
 
-@dataclass
-class _Interval:
-    lo: int
-    hi: int
-
-    def clamp(self, lo: int, hi: int) -> None:
-        self.lo = max(self.lo, lo)
-        self.hi = min(self.hi, hi)
-
-    @property
-    def empty(self) -> bool:
-        return self.lo > self.hi
+def _count_candidates(g_lo: int, g_hi: int, t_lo: int, t_hi: int) -> int:
+    """候选取值内满足 毛重>=皮重 的整数组合数（毛重区间宽度不超过档距）。"""
+    if g_lo > g_hi or t_lo > t_hi or g_hi < t_lo:
+        return 0
+    total = 0
+    for g in range(g_lo, g_hi + 1):
+        hi = min(t_hi, g)
+        if hi >= t_lo:
+            total += hi - t_lo + 1
+    return total
 
 
-@dataclass
-class _Branch:
-    """R* 的一个拒收分支。"""
-    branch_type: str
-    weight: str | None = None
-    low: int | None = None
-    high: int | None = None
-    max_diff: int | None = None
-    label: str = ""
-
-
-@dataclass
-class _Constraints:
-    iv: dict[str, _Interval]
-    diff_c: int | None
-
-    @classmethod
-    def build(cls, rules: list[Rule]) -> "_Constraints":
-        iv = {
-            "gross": _Interval(0, MAX_W),
-            "tare": _Interval(0, MAX_W),
-            "declared_net": _Interval(0, MAX_W),
-            "actual_net": _Interval(0, MAX_W),
-        }
-        diff_c: int | None = None
-        for r in rules:
-            if r.kind == "interval":
-                iv[r.weight].clamp(r.low, r.high)
-            else:
-                diff_c = r.max_diff if diff_c is None else min(diff_c, r.max_diff)
-        return cls(iv, diff_c)
-
-
-def _gross_tare_n_range(g: _Interval, t: _Interval) -> tuple[int, int]:
-    """给定 G、T 的整数区间（含 G>=T 的硬性要求），N=G-T 的可达范围。"""
-    n_lo = max(0, g.lo - t.hi)
-    n_hi = min(MAX_W, g.hi - t.lo)
-    return n_lo, n_hi
-
-
-def feasible_branch(rules: list[Rule], branch: _Branch) -> Ticket | None:
-    """判定在给定规则集 + 某拒收分支下是否存在合法样单；存在则返回一张见证磅单。
-
-    统一模型：固定 D 后，每个差值约束给出 N=G-T 的一个整数允许窗口，
-    各窗口与 N 自身区间的交非空即可行（线性约束在整数盒上的精确存在性）：
-      |D-N| <= c        ->  N ∈ [d-c, d+c]
-      D - N >= c+1      ->  N <= d-c-1
-      N - D >= c+1      ->  N >= d+c+1
-    最后由独立复核兜底。
-    """
-    cs = _Constraints.build(rules)
-    iv, diff_c = cs.iv, cs.diff_c
-
-    # 1) interval 型分支直接收紧对应重量区间
-    if branch.branch_type == "interval_high":
-        iv[branch.weight].clamp(branch.high + 1, MAX_W)   # w > high
-    elif branch.branch_type == "interval_low":
-        iv[branch.weight].clamp(0, branch.low - 1)        # w < low
-
-    if any(i.empty for i in iv.values()):
-        return None
-
-    # 2) N 必须能由 G-T 在 G>=T 下达到
-    n_lo_gt, n_hi_gt = _gross_tare_n_range(iv["gross"], iv["tare"])
-    iv["actual_net"].clamp(n_lo_gt, n_hi_gt)
-    if iv["actual_net"].empty:
-        return None
-
-    d_iv, n_iv = iv["declared_net"], iv["actual_net"]
-
-    def window_for(d: int) -> _Interval | None:
-        """给定 D=d 时，全部差值约束允许的 N 窗口；与 N 区间交空则返回 None。"""
-        lo, hi = n_iv.lo, n_iv.hi
-        if diff_c is not None:
-            lo = max(lo, d - diff_c)
-            hi = min(hi, d + diff_c)
-        if branch.branch_type == "d_minus_n_gte":
-            hi = min(hi, d - branch.max_diff - 1)
-        elif branch.branch_type == "n_minus_d_gte":
-            lo = max(lo, d + branch.max_diff + 1)
-        if lo > hi:
-            return None
-        return _Interval(lo, hi)
-
-    # 3) 把窗口非空条件整理为 d 的整数闭区间交，O(1) 求可行 d：
-    #    通用窗口下界 L(d)=max(n_lo, d-c0, d+kb)，上界 H(d)=min(n_hi, d+c0, d-ka)
-    #    其中 c0=diff_c（无则忽略），ka=拒收 D-N 阈值，kb=拒收 N-D 阈值。
-    d_lo, d_hi = d_iv.lo, d_iv.hi
-
-    def shrink(d_lo: int, d_hi: int) -> tuple[int, int] | None:
-        lo, hi = d_lo, d_hi
-        # n_lo <= d + c0   -> d >= n_lo - c0
-        # n_lo <= d - ka   -> d >= n_lo + ka
-        # d - c0 <= n_hi   -> d <= n_hi + c0
-        # d + kb <= n_hi   -> d <= n_hi - kb
-        if diff_c is not None:
-            lo = max(lo, n_iv.lo - diff_c)
-            hi = min(hi, n_iv.hi + diff_c)
-        if branch.branch_type == "d_minus_n_gte":
-            lo = max(lo, n_iv.lo + branch.max_diff + 1)
-        if branch.branch_type == "n_minus_d_gte":
-            hi = min(hi, n_iv.hi - branch.max_diff - 1)
-        return (lo, hi) if lo <= hi else None
-
-    feasible_d = shrink(d_lo, d_hi)
-    if feasible_d is None:
-        return None
-    d = feasible_d[0]
-    win = window_for(d)
-    if win is None:
-        # 理论上不会发生（代数判据与窗口等价），保险起见再试另一端
-        d = feasible_d[1]
-        win = window_for(d)
-        if win is None:
-            return None
-    n = win.lo
-
-    # 4) 由 N 构造 G/T：T ∈ [t_lo,t_hi] ∩ [g_lo-n, g_hi-n]
-    g_iv, t_iv = iv["gross"], iv["tare"]
-    t_lo2 = max(t_iv.lo, g_iv.lo - n)
-    t_hi2 = min(t_iv.hi, g_iv.hi - n)
-    if t_lo2 > t_hi2:
-        return None
-    t = t_lo2
-    g = t + n
-
-    ticket = Ticket(gross=g, tare=t, declared_net=d)
-    # 5) 独立复核：硬约束、全部规则通过、分支拒收条件成立
-    if ticket.validate_hard() is not None:
-        return None
-    for r in rules:
-        ok, _ = r.evaluate(ticket)
-        if not ok:
-            return None
-    if not _branch_holds(ticket, branch):
-        return None
-    return ticket
-
-
-def _branch_holds(ticket: Ticket, branch: _Branch) -> bool:
-    if branch.branch_type == "interval_high":
-        return ticket.value_of(branch.weight) > branch.high
-    if branch.branch_type == "interval_low":
-        return ticket.value_of(branch.weight) < branch.low
-    if branch.branch_type == "d_minus_n_gte":
-        return ticket.declared_net - ticket.actual_net >= branch.max_diff + 1
-    if branch.branch_type == "n_minus_d_gte":
-        return ticket.actual_net - ticket.declared_net >= branch.max_diff + 1
-    return False
-
-
-def _branches_of(rule: Rule) -> list[_Branch]:
+def _rule_bounds(rule: Rule, declared_net: int):
+    """把一条规则化为一组 (毛重, 皮重, 实际净重) 上下界；申报净重恒定不满足时返回 None。"""
+    g = (0, MAX_W)
+    t = (0, MAX_W)
+    n = (0, MAX_W)
     if rule.kind == "interval":
-        return [
-            _Branch("interval_high", weight=rule.weight, high=rule.high,
-                    label=f"{WEIGHT_LABELS[rule.weight]} > {rule.high}"),
-            _Branch("interval_low", weight=rule.weight, low=rule.low,
-                    label=f"{WEIGHT_LABELS[rule.weight]} < {rule.low}"),
-        ]
-    return [
-        _Branch("d_minus_n_gte", max_diff=rule.max_diff,
-                label=f"申报净重 − 实际净重 ≥ {rule.max_diff + 1}"),
-        _Branch("n_minus_d_gte", max_diff=rule.max_diff,
-                label=f"实际净重 − 申报净重 ≥ {rule.max_diff + 1}"),
-    ]
-
-
-@dataclass
-class SolveResult:
-    solvable: bool
-    ticket: Ticket | None = None
-    branch: _Branch | None = None
-    target: Rule | None = None
-    core: list[Rule] = field(default_factory=list)
-    note: str = ""
-
-
-def solve(old_rules: list[Rule], new_rules: list[Rule], target_id: str,
-          fixed_rules: list[Rule] | None = None) -> SolveResult:
-    """主入口：为 target_id 指定的新规则寻找能单独触发它的样单。
-
-    fixed_rules 与重量硬限制同等对待：始终生效、不参与阻断集的删除过程。
-    """
-    target = next((r for r in new_rules if r.rid == target_id), None)
-    if target is None:
-        raise ValueError("所选新规则不存在")
-
-    fixed_rules = fixed_rules or []
-    fixed_ids = {r.rid for r in fixed_rules}
-    base_rules = fixed_rules + old_rules + [
-        r for r in new_rules if r.rid != target_id
-    ]
-
-    for branch in _branches_of(target):
-        ticket = feasible_branch(base_rules, branch)
-        if ticket is not None:
-            return SolveResult(True, ticket=ticket, branch=branch, target=target)
-
-    # 无解：删除法求包含意义下最小阻断集（fixed_rules 不可删除）
-    candidates = [r for r in base_rules if r.rid not in fixed_ids]
-    core: list[Rule] = []
-    for r in list(candidates):
-        rest = fixed_rules + [x for x in candidates if x.rid != r.rid]
-        still_unsat = all(
-            feasible_branch(rest, b) is None for b in _branches_of(target)
-        )
-        if still_unsat:
-            candidates = [x for x in candidates if x.rid != r.rid]
-        else:
-            core.append(r)
-
-    # 复核最小性：少任一项必须有解（固定限制仍保留）
-    for r in core:
-        rest = fixed_rules + [x for x in core if x.rid != r.rid]
-        if all(feasible_branch(rest, b) is None for b in _branches_of(target)):
-            raise RuntimeError(f"阻断集最小性复核失败: {r.rid}")
-
-    if not core:
-        note = "所选规则的拒收条件在重量固定限制下本身不可能出现，无需其它规则即可阻断所有样单。"
+        if rule.weight == "gross":
+            g = (rule.low, rule.high)
+        elif rule.weight == "tare":
+            t = (rule.low, rule.high)
+        elif rule.weight == "actual_net":
+            n = (rule.low, rule.high)
+        else:  # declared_net：对一张票是常量
+            if not (rule.low <= declared_net <= rule.high):
+                return None
     else:
-        note = ("保留重量固定限制与所选规则拒收条件，以下规则已足以挡住所有样单；"
-                "少任一项即有解。")
-    return SolveResult(False, target=target, core=core, note=note)
+        n = (max(0, declared_net - rule.max_diff),
+             min(MAX_W, declared_net + rule.max_diff))
+    return g[0], g[1], t[0], t[1], n[0], n[1]
+
+
+def _count_passing(g_lo: int, g_hi: int, t_lo: int, t_hi: int,
+                   declared_net: int, rules: list[Rule]) -> int:
+    """候选组合中能同时通过全部规则的数量。"""
+    b_g_lo, b_g_hi = 0, MAX_W
+    b_t_lo, b_t_hi = 0, MAX_W
+    b_n_lo, b_n_hi = 0, MAX_W
+    for rule in rules:
+        bounds = _rule_bounds(rule, declared_net)
+        if bounds is None:
+            return 0
+        b_g_lo = max(b_g_lo, bounds[0])
+        b_g_hi = min(b_g_hi, bounds[1])
+        b_t_lo = max(b_t_lo, bounds[2])
+        b_t_hi = min(b_t_hi, bounds[3])
+        b_n_lo = max(b_n_lo, bounds[4])
+        b_n_hi = min(b_n_hi, bounds[5])
+    g_lo = max(g_lo, b_g_lo)
+    g_hi = min(g_hi, b_g_hi)
+    t_lo = max(t_lo, b_t_lo)
+    t_hi = min(t_hi, b_t_hi)
+    if g_lo > g_hi or t_lo > t_hi or b_n_lo > b_n_hi:
+        return 0
+    total = 0
+    for g in range(g_lo, g_hi + 1):
+        lo = max(t_lo, g - b_n_hi)
+        hi = min(t_hi, g - b_n_lo)
+        if hi >= lo:
+            total += hi - lo + 1
+    return total
+
+
+@dataclass(frozen=True)
+class Judgement:
+    status: str
+    reason: str
+    candidate_count: int
+    pass_count: int
+    gross_range: tuple[int, int] | None
+    tare_range: tuple[int, int] | None
+    blocking_rule_ids: tuple[str, ...] = ()
+
+
+def _archive_error_reason(ticket: ArchivedTicket, step: int,
+                          gross_range, tare_range) -> str:
+    if gross_range is None:
+        return (f"归档毛重 {ticket.gross} 千克不是档距 {step} 的整数倍，"
+                f"不存在能四舍五入得到它的整数原值。")
+    if tare_range is None:
+        return (f"归档皮重 {ticket.tare} 千克不是档距 {step} 的整数倍，"
+                f"不存在能四舍五入得到它的整数原值。")
+    return (f"归档毛重 {ticket.gross}（可还原 {gross_range[0]}~{gross_range[1]}）、"
+            f"皮重 {ticket.tare}（可还原 {tare_range[0]}~{tare_range[1]}）"
+            f"在毛重 ≥ 皮重的固定限制下没有任何整数组合。")
+
+
+def judge(ticket: ArchivedTicket, step: int, rules: list[Rule],
+          sup_gross: int | None = None, sup_tare: int | None = None) -> Judgement:
+    """逐票判定。
+
+    sup_gross / sup_tare 是已经过 check_supplement 校验的补录原值；
+    为 None 表示该侧仍使用归档可还原范围。
+    """
+    if sup_gross is not None:
+        gross_range: tuple[int, int] | None = (sup_gross, sup_gross)
+    else:
+        gross_range = raw_value_range(ticket.gross, step)
+    if sup_tare is not None:
+        tare_range: tuple[int, int] | None = (sup_tare, sup_tare)
+    else:
+        tare_range = raw_value_range(ticket.tare, step)
+
+    if gross_range is None or tare_range is None:
+        return Judgement(STATUS_ARCHIVE_ERROR,
+                         _archive_error_reason(ticket, step, gross_range, tare_range),
+                         0, 0, gross_range, tare_range)
+
+    g_lo, g_hi = gross_range
+    t_lo, t_hi = tare_range
+    candidate_count = _count_candidates(g_lo, g_hi, t_lo, t_hi)
+    if candidate_count == 0:
+        return Judgement(STATUS_ARCHIVE_ERROR,
+                         _archive_error_reason(ticket, step, gross_range, tare_range),
+                         0, 0, gross_range, tare_range)
+
+    pass_count = _count_passing(g_lo, g_hi, t_lo, t_hi,
+                                ticket.declared_net, rules)
+
+    if pass_count == candidate_count:
+        return Judgement(
+            STATUS_ADMITTED,
+            f"{candidate_count} 个候选整数组合全部通过所选版本的 {len(rules)} 条规则。",
+            candidate_count, pass_count, gross_range, tare_range,
+        )
+    if pass_count == 0:
+        blocking = tuple(
+            r.rid for r in rules
+            if _count_passing(g_lo, g_hi, t_lo, t_hi,
+                              ticket.declared_net, [r]) == 0
+        )
+        if blocking:
+            detail = "其中规则 " + "、".join(blocking) + " 单独看也无任何候选组合能通过。"
+        else:
+            detail = "各规则单独都有候选组合能通过，但没有组合能同时通过全部规则。"
+        return Judgement(
+            STATUS_REJECTED,
+            f"{candidate_count} 个候选整数组合全部未通过所选规则；{detail}",
+            candidate_count, pass_count, gross_range, tare_range, blocking,
+        )
+    return Judgement(
+        STATUS_PENDING,
+        f"{candidate_count} 个候选整数组合中有 {pass_count} 个通过、"
+        f"{candidate_count - pass_count} 个未通过，需核对纸单。",
+        candidate_count, pass_count, gross_range, tare_range,
+    )
+
+
+def check_supplement(ticket: ArchivedTicket, step: int,
+                     current_gross: int | None, current_tare: int | None,
+                     new_gross: int | None, new_tare: int | None) -> str | None:
+    """校验一次补录；合法返回 None，否则返回退回原因。
+
+    new_gross / new_tare 为本次提交的补录值（None 表示该侧不提交）。
+    current_* 是此前已生效的补录值：已补原值必须继续成立，同一项不允许改成
+    不同的值，否则这次补录整次退回、保留上次结果。
+    """
+    if new_gross is None and new_tare is None:
+        return "请至少填写毛重或皮重一项后再补录。"
+
+    for label, value, current in (
+        ("毛重", new_gross, current_gross),
+        ("皮重", new_tare, current_tare),
+    ):
+        if value is not None and current is not None and value != current:
+            return (f"该票{label}已补录为 {current} 千克，本次提交 {value} 千克"
+                    f"与已补原值不一致，本次补录已退回，保留上次结果。")
+
+    for label, value, archived in (
+        ("毛重", new_gross, ticket.gross),
+        ("皮重", new_tare, ticket.tare),
+    ):
+        if value is None:
+            continue
+        if not isinstance(value, int) or not (0 <= value <= MAX_W):
+            return f"补录{label}必须是 0~{MAX_W} 的整数。"
+        rounded = round_half_up(value, step)
+        if rounded != archived:
+            return (f"补录{label} {value} 千克按档距 {step} 四舍五入为 {rounded}，"
+                    f"与归档读数 {archived} 不一致，本次补录已退回。")
+
+    gross = new_gross if new_gross is not None else current_gross
+    tare = new_tare if new_tare is not None else current_tare
+    gross_range = (gross, gross) if gross is not None else raw_value_range(ticket.gross, step)
+    tare_range = (tare, tare) if tare is not None else raw_value_range(ticket.tare, step)
+    if (gross_range is None or tare_range is None
+            or _count_candidates(*gross_range, *tare_range) == 0):
+        return ("补录后毛重、皮重无法同时满足归档读数、已补原值和"
+                "毛重 ≥ 皮重的固定限制，本次补录已退回，保留上次结果。")
+    return None
+
+
+def admitted_ticket_ids(tickets: list[tuple[ArchivedTicket, Judgement]]) -> list[str]:
+    return [ticket.ticket_id for ticket, judgement in tickets
+            if judgement.status == STATUS_ADMITTED]

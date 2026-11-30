@@ -1,9 +1,9 @@
+.git/
+.gitignore
+README.md
 __pycache__/
 *.pyc
 .venv/
 venv/
 .pytest_cache/
-*.egg-info/
-.git/
-.gitignore
-README.md
+app/test_app.py

@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} · 判定结果</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="wide">
+  <h1>{{ title }} · 判定结果</h1>
+  <p class="sub">
+    批次 <code>{{ ws.ws_id[:8] }}</code> · 导入于 {{ ws.created_at }} ·
+    档距 <strong>{{ ws.step }}</strong> 千克 ·
+    规则版本 <strong>{{ ws.ruleset_name }}</strong>
+    <span class="muted">（复核沿用此版本）</span>
+  </p>
+  <p class="sub small">当前判定版本 v{{ ws.version }}，每次补录生效都会推进版本号。</p>
+</header>
+
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% for category, message in messages %}
+    <section class="banner {{ category }}">{{ message }}</section>
+  {% endfor %}
+{% endwith %}
+
+<section class="summary">
+  {% for status in status_order %}
+  <div class="stat stat-{{ status }}">
+    <div class="stat-num">{{ summary[status] }}</div>
+    <div class="stat-label">{{ status_labels[status] }}</div>
+  </div>
+  {% endfor %}
+  <div class="stat stat-total">
+    <div class="stat-num">{{ ws.entries|length }}</div>
+    <div class="stat-label">总票数</div>
+  </div>
+</section>
+
+<section class="toolbar">
+  <a class="btn primary {% if admitted_count == 0 %}disabled{% endif %}"
+     {% if admitted_count > 0 %}href="{{ url_for('download_admitted') }}"{% else %}aria-disabled="true"{% endif %}>
+    下载准入票号 CSV（{{ admitted_count }} 票）
+  </a>
+  <a class="btn" href="{{ url_for('index') }}">导入新批次</a>
+  <form method="post" action="{{ url_for('reset') }}" class="inline-form"
+        onsubmit="return confirm('结束当前批次？未下载的判定结果将丢失。');">
+    <button type="submit" class="btn danger">结束当前批次</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>逐票判定与补录</h2>
+  <p class="hint">
+    补录纸单原值毛重 / 皮重（可只填一项，另一项沿用上次补录值）。补录值按档距四舍五入后
+    必须等于归档读数，并与固定重量限制、已补原值同时相容；已补原值视为锁定，同项提交不同值
+    也会退回。任一条不满足则整次补录退回，保留上次结果。补录生效后立即按导入时选定的规则
+    版本重新判定。
+  </p>
+  <table class="tickets">
+    <thead>
+      <tr>
+        <th>票号</th>
+        <th>归档毛重</th><th>归档皮重</th><th>申报净重</th>
+        <th>可还原毛重</th><th>可还原皮重</th>
+        <th>候选组合</th><th>判定</th><th>说明</th><th>补录</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for e in ws.entries %}
+      {% set j = e.judgement %}
+      <tr class="row-{{ j.status }}" id="ticket-{{ e.anchor }}">
+        <td class="tid">{{ e.ticket_id }}</td>
+        <td class="num">{{ e.gross }}</td>
+        <td class="num">{{ e.tare }}</td>
+        <td class="num">{{ e.declared_net }}</td>
+        <td class="num small">
+          {% if j.gross_range %}{{ j.gross_range[0] }}~{{ j.gross_range[1] }}
+            {% if e.sup_gross is not none %}<span class="sup">补 {{ e.sup_gross }}</span>{% endif %}
+          {% else %}—{% endif %}
+        </td>
+        <td class="num small">
+          {% if j.tare_range %}{{ j.tare_range[0] }}~{{ j.tare_range[1] }}
+            {% if e.sup_tare is not none %}<span class="sup">补 {{ e.sup_tare }}</span>{% endif %}
+          {% else %}—{% endif %}
+        </td>
+        <td class="num">{{ j.candidate_count }}<span class="muted"> / 过 {{ j.pass_count }}</span></td>
+        <td><span class="badge badge-{{ j.status }}">{{ status_labels[j.status] }}</span></td>
+        <td class="reason">
+          {{ j.reason }}
+          {% if e.last_error %}
+            <div class="inline-error">补录已退回：{{ e.last_error }}</div>
+          {% endif %}
+          {% if e.last_action %}<div class="inline-ok">{{ e.last_action }}</div>{% endif %}
+        </td>
+        <td class="supplement">
+          <form method="post" action="{{ url_for('supplement') }}" class="supp-form">
+            <input type="hidden" name="ticket_id" value="{{ e.ticket_id }}">
+            <label>毛重
+              <input type="number" name="gross" min="0" max="100000" step="1"
+                     placeholder="{{ e.sup_gross if e.sup_gross is not none else '原值' }}">
+            </label>
+            <label>皮重
+              <input type="number" name="tare" min="0" max="100000" step="1"
+                     placeholder="{{ e.sup_tare if e.sup_tare is not none else '原值' }}">
+            </label>
+            <button type="submit" class="btn tiny primary">补录并复核</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<footer class="foot">
+  固定重量限制：毛重、皮重、申报净重均为 0~100000 的整数，且毛重 ≥ 皮重。
+  判定口径：候选组合全部通过→准入仓；全部未通过→退回；部分通过→待查纸单；无候选组合→归档有误。
+</footer>
+</body>
+</html>

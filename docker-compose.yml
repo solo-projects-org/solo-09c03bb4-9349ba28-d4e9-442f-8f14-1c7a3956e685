@@ -1,13 +1,17 @@
 services:
   web:
     build: .
-    image: weighbridge-rule-solver:latest
-    container_name: weighbridge-rule-solver
+    image: weighbridge-archive-check:latest
+    container_name: weighbridge-archive-check
     ports:
       - "8000:8000"
+    environment:
+      # 生产部署请替换为随机值，否则会话 cookie 可被伪造
+      SECRET_KEY: ${SECRET_KEY:-dev-only-change-me}
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=5)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5)"]
       interval: 30s
       timeout: 5s
+      start_period: 10s
       retries: 3
